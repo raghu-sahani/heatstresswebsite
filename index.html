@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>WBGT Logs Viewer</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+
+  <style>
+    :root{
+      --bg:#f5f7fb; --card:#fff; --line:#e7ecf3; --text:#1f2937;
+      --green:#22c55e; --yellow:#f59e0b; --red:#ef4444; --muted:#6b7280;
+    }
+    body{font-family:system-ui,Segoe UI,Arial,sans-serif;background:var(--bg);margin:0;padding:24px;color:var(--text)}
+    h1{margin:0 0 16px}
+    .row{display:flex;gap:8px;align-items:center;margin-bottom:16px;flex-wrap:wrap}
+    input,button{padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:#fff}
+    button{cursor:pointer}
+    .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+    #chartWrap{margin-top:8px}
+    table{width:100%;border-collapse:collapse;background:var(--card);border-radius:10px;overflow:hidden;margin-top:16px}
+    th,td{border:1px solid var(--line);padding:8px;text-align:center}
+    th{background:#f0f4fa}
+    .pill{display:inline-block;padding:3px 8px;border-radius:999px;font-size:12px;color:#fff}
+    .pill.green{background:var(--green)}
+    .pill.yellow{background:var(--yellow)}
+    .pill.red{background:var(--red)}
+    .muted{color:var(--muted)}
+    /* Toasts */
+    #toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:9999}
+    .toast{min-width:260px;max-width:360px;background:#fff;border:1px solid var(--line);border-left:6px solid var(--yellow);
+           padding:10px 12px;border-radius:8px;box-shadow:0 10px 20px rgba(0,0,0,.08);animation:slide .25s ease}
+    .toast.red{border-left-color:var(--red)}
+    .toast.green{border-left-color:var(--green)}
+    .toast h4{margin:0 0 4px;font-size:14px}
+    .toast p{margin:0;font-size:13px}
+    @keyframes slide{from{transform:translateY(8px);opacity:.6}to{transform:none;opacity:1}}
+  </style>
+</head>
+<body>
+  <h1>WBGT Logs Viewer</h1>
+
+  <div class="row">
+    <label>Device ID:
+      <input id="did" placeholder="e.g. 94F0A4080814" style="width:220px"/>
+    </label>
+    <button id="btnLoad">Load</button>
+    <button id="btnCsv">Download CSV</button>
+    <button id="btnPdf">Download PDF</button>
+    <span id="liveBadge" class="muted">—</span>
+  </div>
+
+  <div class="card" id="latest">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <div><strong>Latest:</strong> <span id="lt-time" class="muted">--:--:--</span></div>
+      <div>Temp: <strong id="lt-temp">--.-</strong> °C</div>
+      <div>WBGT: <strong id="lt-wbgt">--.-</strong> °C</div>
+      <div>Status: <span id="lt-status" class="pill">—</span></div>
+    </div>
+    <div class="muted" id="lt-action" style="margin-top:6px">Action: —</div>
+  </div>
+
+  <div id="chartWrap" class="card">
+    <canvas id="wbgtChart" height="110"></canvas>
+  </div>
+
+  <table id="logTable">
+    <thead>
+      <tr><th>Time</th><th>Temp (°C)</th><th>WBGT (°C)</th><th>Status</th><th>Action</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <div id="toasts"></div>
+
+  <script type="module">
+    // ----- Firebase (v9)
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/9.22.2/firebase-app.js";
+    import { getFirestore, doc, getDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyCGR55TTU3esWUCK3JUd8War-KO6HyZigQ",
+      authDomain: "heat-stress-4b4d2.firebaseapp.com",
+      projectId: "heat-stress-4b4d2",
+    };
+    const app = initializeApp(firebaseConfig);
+    const db  = getFirestore(app);
+
+    // ----- DOM
+    const didInput = document.getElementById('did');
+    const btnLoad = document.getElementById('btnLoad');
+    const btnCsv  = document.getElementById('btnCsv');
+    const btnPdf  = document.getElementById('btnPdf');
+    const tbody   = document.querySelector('#logTable tbody');
+    const liveBadge = document.getElementById('liveBadge');
+
+    // latest refs
+    const ltTime   = document.getElementById('lt-time');
+    const ltTemp   = document.getElementById('lt-temp');
+    const ltWBGT   = document.getElementById('lt-wbgt');
+    const ltStatus = document.getElementById('lt-status');
+    const ltAction = document.getElementById('lt-action');
+
+    // Chart
+    let chart;
+    function renderChart(labels, temps, wbgts){
+      if(chart) chart.destroy();
+      const ctx = document.getElementById('wbgtChart').getContext('2d');
+      chart = new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels,
+          datasets: [
+            { label:'Temp (°C)', data:temps, fill:false },
+            { label:'WBGT (°C)', data:wbgts, fill:false }
+          ]
+        },
+        options: {
+          responsive:true,
+          maintainAspectRatio:false,
+          interaction:{mode:'index',intersect:false},
+          plugins:{ legend:{ position:'bottom' } },
+          scales:{ x:{ ticks:{ maxTicksLimit:12 } } }
+        }
+      });
+    }
+
+    // Normalize one log entry (supports REST or SDK shapes)
+    function normalizeEntry(entry){
+      if (entry && entry.mapValue && entry.mapValue.fields){
+        const f = entry.mapValue.fields;
+        return {
+          time:   f.time?.stringValue ?? "",
+          temp:   Number(f.temp?.doubleValue ?? f.temp?.integerValue ?? 0),
+          wbgt:   Number(f.wbgt?.doubleValue ?? f.wbgt?.integerValue ?? 0),
+          status: f.status?.stringValue ?? computeStatus(Number(f.wbgt?.doubleValue ?? 0)),
+          action: f.action?.stringValue ?? computeAction(Number(f.wbgt?.doubleValue ?? 0)),
+        };
+      }
+      return {
+        time:   entry?.time ?? "",
+        temp:   Number(entry?.temp ?? 0),
+        wbgt:   Number(entry?.wbgt ?? 0),
+        status: entry?.status ?? computeStatus(Number(entry?.wbgt ?? 0)),
+        action: entry?.action ?? computeAction(Number(entry?.wbgt ?? 0)),
+      };
+    }
+
+    // Fallback calculators (if status/action missing)
+    function computeStatus(w){
+      if (w >= 30) return "Red";
+      if (w >= 27) return "Yellow";
+      return "Green";
+    }
+    function computeAction(w){
+      if (w < 26.6) return "No action necessary";
+      if (w < 29.4) return "15 min break/hr";
+      if (w < 31.1) return "30 min break/hr";
+      if (w < 32.2) return "40 min break/hr";
+      return "45 min break/hr";
+    }
+
+    // Toasts
+    const toasts = document.getElementById('toasts');
+    function showToast(title, message, level="yellow"){
+      const el = document.createElement('div');
+      el.className = `toast ${level}`;
+      el.innerHTML = `<h4>${title}</h4><p>${message}</p>`;
+      toasts.appendChild(el);
+      setTimeout(()=> el.remove(), 8000);
+    }
+
+    // Fill latest + table + chart
+    function paint(log){
+      tbody.innerHTML = '';
+      const labels=[], temps=[], wbgts=[];
+      for (const r of log){
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${r.time}</td>
+          <td>${r.temp.toFixed(1)}</td>
+          <td>${r.wbgt.toFixed(1)}</td>
+          <td>${r.status}</td>
+          <td>${r.action}</td>`;
+        tbody.appendChild(tr);
+        labels.push(r.time); temps.push(r.temp); wbgts.push(r.wbgt);
+      }
+      renderChart(labels, temps, wbgts);
+
+      // Latest
+      const last = log[log.length-1];
+      if(last){
+        ltTime.textContent = last.time;
+        ltTemp.textContent = last.temp.toFixed(1);
+        ltWBGT.textContent = last.wbgt.toFixed(1);
+        ltAction.textContent = `Action: ${last.action}`;
+        ltStatus.textContent = last.status;
+        ltStatus.className = `pill ${last.status.toLowerCase()}`;
+      } else {
+        ltTime.textContent = '--:--:--';
+        ltTemp.textContent = '--.-';
+        ltWBGT.textContent = '--.-';
+        ltAction.textContent = 'Action: —';
+        ltStatus.textContent = '—';
+        ltStatus.className = 'pill';
+      }
+    }
+
+    // Track last alerted timestamp to avoid duplicate popups
+    let lastAlertKey = "";
+
+    // Subscribe live
+    let unsub = null;
+    async function subscribe(){
+      const did = didInput.value.trim();
+      if(!did){ alert("Enter Device ID"); return; }
+      if (unsub) { unsub(); unsub = null; }
+      const ref = doc(db, "sensorData", did);
+      liveBadge.textContent = "Connecting…";
+      unsub = onSnapshot(ref, snap=>{
+        if(!snap.exists()){
+          liveBadge.textContent = "No document";
+          tbody.innerHTML=''; if(chart) chart.destroy();
+          return;
+        }
+        liveBadge.textContent = "Live";
+        const data = snap.data();
+        const rawLog = data.dataLog || [];
+        const log = rawLog.map(normalizeEntry);
+
+        // Paint UI
+        paint(log);
+
+        // Pop warnings for the latest entry only
+        const last = log[log.length-1];
+        if(last){
+          const key = `${last.time}_${last.status}_${last.wbgt.toFixed(1)}`;
+          if(key !== lastAlertKey){
+            if(last.status === "Red"){
+              showToast("⚠️ Heat Stress — RED",
+                        `WBGT ${last.wbgt.toFixed(1)}°C. ${last.action}`, "red");
+            } else if(last.status === "Yellow"){
+              showToast("Caution — YELLOW",
+                        `WBGT ${last.wbgt.toFixed(1)}°C. ${last.action}`, "yellow");
+            } else {
+              // Optional: uncomment to show green toasts too
+              // showToast("Normal", `WBGT ${last.wbgt.toFixed(1)}°C. ${last.action}`, "green");
+            }
+            lastAlertKey = key;
+          }
+        }
+      }, err=>{
+        liveBadge.textContent = "Error";
+        console.error(err);
+      });
+    }
+
+    // CSV/PDF
+    function downloadCSV(){
+      const rows = [["Time","Temp (°C)","WBGT (°C)","Status","Action"]];
+      [...tbody.querySelectorAll("tr")].forEach(tr=>{
+        rows.push([...tr.children].map(td=>td.textContent));
+      });
+      const csv = rows.map(r=>r.map(v=>{
+        const s = String(v).replace(/"/g,'""');
+        return /[",\n]/.test(s) ? `"${s}"` : s;
+      }).join(",")).join("\n");
+      const blob = new Blob([csv],{type:"text/csv"});
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `wbgt_${didInput.value.trim() || 'logs'}.csv`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+    function downloadPDF(){
+      const { jsPDF } = window.jspdf;
+      const doc = new jsPDF();
+      doc.text(`WBGT Logs — ${didInput.value.trim() || ''}`, 14, 16);
+      const head = [["Time","Temp (°C)","WBGT (°C)","Status","Action"]];
+      const body = [...tbody.querySelectorAll("tr")].map(tr=>[...tr.children].map(td=>td.textContent));
+      doc.autoTable({ head, body, startY: 22 });
+      doc.save(`wbgt_${didInput.value.trim() || 'logs'}.pdf`);
+    }
+
+    // Wire buttons
+    btnLoad.addEventListener('click', subscribe);
+    btnCsv.addEventListener('click',  downloadCSV);
+    btnPdf.addEventListener('click',  downloadPDF);
+
+    // Optional: auto-load from ?did=...
+    const urlDid = new URLSearchParams(location.search).get('did');
+    if(urlDid){ didInput.value = urlDid; subscribe(); }
+  </script>
+</body>
+</html>
